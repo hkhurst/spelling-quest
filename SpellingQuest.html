@@ -126,6 +126,7 @@ async function sbRecordTest(profileId, { totalCoins, isFullScore, words, scores 
     words_tested: words.length,
   }).select('id').single();
   if (!session) return;
+  // Use round-3 (final challenge) as the definitive result for each word
   const results = words.map(word => {
     const e = scores[`3-${word}`];
     const correct = e?.correct || false;
@@ -228,6 +229,7 @@ function SpellingQuest() {
     });
     const { data: { subscription } } = window.sb.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT') { setSbUser(null); setAdminAuthed(false); }
+      if (event === 'TOKEN_REFRESHED' && session?.user) { setSbUser(session.user); }
     });
     return () => subscription.unsubscribe();
   }, []);
@@ -288,6 +290,9 @@ function SpellingQuest() {
       setAppState(DEFAULT_STATE);
       saveState(DEFAULT_STATE);
     }
+    // Reload from Supabase so UI reflects the migrated/fresh state
+    const res = await sbLoadState(sbUser.id).catch(() => null);
+    if (res) { setAppState(res.state); saveState(res.state); sbProfileIds.current = res.profileIds; }
   }
 
   // ── Persist to localStorage + debounce-sync profiles/wordbanks to Supabase ──
