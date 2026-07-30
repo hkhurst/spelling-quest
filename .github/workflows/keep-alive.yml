@@ -1,0 +1,39 @@
+name: Keep Supabase Projects Alive
+
+# Runs every 4 days — well within Supabase's 7-day pause threshold.
+# Makes a real DB query to each project (a plain URL ping doesn't count).
+on:
+  schedule:
+    - cron: '0 8 */4 * *'   # 08:00 UTC every 4 days
+  workflow_dispatch:          # also allows manual trigger from GitHub Actions tab
+
+jobs:
+  ping-spelling-quest:
+    name: Ping spelling-quest Supabase
+    runs-on: ubuntu-latest
+    steps:
+      - name: Query profiles table
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            "https://axqxcrbevelzgwpwifsr.supabase.co/rest/v1/profiles?select=id&limit=1" \
+            -H "apikey: sb_publishable_CEkUKgMRHpY-jpdkMuglqg_oKgSr639" \
+            -H "Authorization: Bearer sb_publishable_CEkUKgMRHpY-jpdkMuglqg_oKgSr639")
+          echo "spelling-quest ping: HTTP $STATUS"
+          if [ "$STATUS" != "200" ]; then
+            echo "Warning: unexpected status $STATUS"
+          fi
+
+  ping-artefact-hub:
+    name: Ping artefact-hub Supabase
+    runs-on: ubuntu-latest
+    steps:
+      - name: Query artefacts table
+        run: |
+          # TODO: replace <TABLE> with a real table name from the artefact-hub project
+          # TODO: replace <ANON_KEY> with the anon key from artefact-hub Supabase project
+          # (Dashboard → Settings → API → anon public)
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            "https://vunwhadlcghtnawunhom.supabase.co/rest/v1/<TABLE>?select=id&limit=1" \
+            -H "apikey: <ANON_KEY>" \
+            -H "Authorization: Bearer <ANON_KEY>")
+          echo "artefact-hub ping: HTTP $STATUS"
