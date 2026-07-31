@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Spelling Quest</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
   </style>
@@ -14,19 +15,21 @@
 
   <script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
   <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
-  
   <script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
 
+  <script>
+    window.sb = supabase.createClient(
+      'https://axqxcrbevelzgwpwifsr.supabase.co',
+      'sb_publishable_CEkUKgMRHpY-jpdkMuglqg_oKgSr639'
+    );
+  </script>
+
   <script type="text/babel" data-presets="react,typescript">
-    // React hooks available as globals
     const { useState, useEffect, useRef, useCallback, useMemo, useReducer,
             useContext, createContext, Fragment, forwardRef, memo } = React;
 
-    
-    
 // ─── STORAGE ──────────────────────────────────────────────────────────────────
 const STORAGE_KEY = "spellingQuest_v4";
-const ADMIN_PASSWORD = "parent123";
 
 function loadState() {
   try { const r = window.localStorage?.getItem(STORAGE_KEY); if (r) return JSON.parse(r); } catch {}
@@ -41,6 +44,98 @@ const DEFAULT_STATE = {
     child2: { name: "Child 2", coins: 0, wordBanks: [], coinHistory: [] },
   },
 };
+
+// ─── SUPABASE DB LAYER ────────────────────────────────────────────────────────
+
+async function sbLoadState(userId) {
+  const { data: profiles } = await window.sb
+    .from('profiles')
+    .select('id, slot, name, coins')
+    .eq('parent_id', userId);
+  if (!profiles?.length) return null;
+
+  const profileIds = {};
+  const result = {
+    profiles: {
+      child1: { ...DEFAULT_STATE.profiles.child1 },
+      child2: { ...DEFAULT_STATE.profiles.child2 },
+    },
+  };
+
+  for (const prof of profiles) {
+    profileIds[prof.slot] = prof.id;
+    const [{ data: wordBanks }, { data: coinHistory }] = await Promise.all([
+      window.sb.from('word_banks')
+        .select('week, words')
+        .eq('profile_id', prof.id)
+        .order('created_at'),
+      window.sb.from('coin_transactions')
+        .select('amount, reason, created_at')
+        .eq('profile_id', prof.id)
+        .order('created_at', { ascending: false })
+        .limit(50),
+    ]);
+    result.profiles[prof.slot] = {
+      name: prof.name,
+      coins: prof.coins,
+      wordBanks: wordBanks || [],
+      coinHistory: (coinHistory || []).map(h => ({
+        amount: h.amount,
+        reason: h.reason,
+        date: new Date(h.created_at).toLocaleDateString(),
+      })),
+    };
+  }
+  return { state: result, profileIds };
+}
+
+async function sbSaveProfile(userId, slot, { name, coins }) {
+  const { data } = await window.sb
+    .from('profiles')
+    .upsert({ parent_id: userId, slot, name, coins }, { onConflict: 'parent_id,slot' })
+    .select('id')
+    .single();
+  return data?.id || null;
+}
+
+async function sbSyncWordBanks(profileId, wordBanks) {
+  await window.sb.from('word_banks').delete().eq('profile_id', profileId);
+  if (wordBanks.length) {
+    await window.sb.from('word_banks').insert(
+      wordBanks.map(b => ({ profile_id: profileId, week: b.week, words: b.words }))
+    );
+  }
+}
+
+async function sbSaveProfilesAndWords(userId, state, sbProfileIds) {
+  for (const slot of ['child1', 'child2']) {
+    const p = state.profiles[slot];
+    const id = await sbSaveProfile(userId, slot, { name: p.name, coins: p.coins });
+    if (id) {
+      sbProfileIds.current[slot] = id;
+      await sbSyncWordBanks(id, p.wordBanks || []);
+    }
+  }
+}
+
+async function sbRecordTest(profileId, { totalCoins, isFullScore, words, scores }) {
+  const { data: session } = await window.sb.from('test_sessions').insert({
+    profile_id: profileId,
+    total_coins_earned: totalCoins,
+    is_perfect_score: isFullScore,
+    words_tested: words.length,
+  }).select('id').single();
+  if (!session) return;
+  // Use round-3 (final challenge) as the definitive result for each word
+  const results = words.map(word => {
+    const e = scores[`3-${word}`];
+    const correct = e?.correct || false;
+    const attempts = e?.attempts || 0;
+    const coins_earned = correct ? (attempts === 0 ? 3 : attempts === 1 ? 2 : 1) : 0;
+    return { session_id: session.id, profile_id: profileId, word, correct, attempts, coins_earned };
+  });
+  await window.sb.from('test_results').insert(results);
+}
 
 // ─── TTS ──────────────────────────────────────────────────────────────────────
 function speakWord(word) {
@@ -78,48 +173,168 @@ const S = {
 };
 
 // ─── FRESH TEST STATE ─────────────────────────────────────────────────────────
-// Kept in main App so it survives navigating to the game and back
 function freshTest() {
   return { round: 1, wordIdx: 0, phase: "show", scores: {}, doOvers: 3, coinsAlreadyAwarded: 0 };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// MIGRATION MODAL
+// ═══════════════════════════════════════════════════════════════════════════════
+function MigrateModal({ onConfirm }) {
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.85)", zIndex: 200, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+      <div style={{ ...S.card, maxWidth: 420, textAlign: "center" }}>
+        <div style={{ fontSize: 48, marginBottom: 8 }}>📦</div>
+        <h2 style={{ color: J.gold, marginTop: 0 }}>Import Local Data?</h2>
+        <p style={{ color: J.cream, fontSize: 14, lineHeight: 1.6 }}>
+          You have existing words and coins saved on this device.<br />
+          Import them into your Supabase account so they sync everywhere?
+        </p>
+        <div style={{ display: "flex", gap: 12, justifyContent: "center", marginTop: 20 }}>
+          <button onClick={() => onConfirm(false)} style={S.btn(J.bark)}>Start Fresh</button>
+          <button onClick={() => onConfirm(true)} style={S.btn(J.leafGreen)}>📥 Import Data</button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MAIN APP
 // ═══════════════════════════════════════════════════════════════════════════════
 function SpellingQuest() {
-  const [appState, setAppState]     = useState(() => loadState() || DEFAULT_STATE);
-  const [screen, setScreen]         = useState("home");
+  const [appState, setAppState]           = useState(() => loadState() || DEFAULT_STATE);
+  const [screen, setScreen]               = useState("home");
   const [activeProfile, setActiveProfile] = useState(null);
-  const [testWords, setTestWords]   = useState(null);   // word list for current test
-  const [adminAuthed, setAdminAuthed] = useState(false);
-  const [gameLives, setGameLives]   = useState(3);
-  const [fromTest, setFromTest]     = useState(false);  // did we leave for a game mid-test?
+  const [testWords, setTestWords]         = useState(null);
+  const [adminAuthed, setAdminAuthed]     = useState(false);
+  const [gameLives, setGameLives]         = useState(3);
+  const [fromTest, setFromTest]           = useState(false);
+  const [ts, setTs]                       = useState(freshTest());
+  const [sbUser, setSbUser]               = useState(null);
+  const [showMigrate, setShowMigrate]     = useState(false);
 
-  // ── ALL TEST STATE LIVES HERE so game navigation doesn't reset it ──────────
-  const [ts, setTs] = useState(freshTest());  // ts = testState
+  const sbProfileIds = useRef({});  // { child1: uuid, child2: uuid }
+  const syncTimer    = useRef(null);
+
   function patchTs(patch) { setTs(s => ({ ...s, ...patch })); }
 
-  useEffect(() => { saveState(appState); }, [appState]);
+  // ── Supabase session check on mount ─────────────────────────────────────────
+  useEffect(() => {
+    window.sb.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user) {
+        setSbUser(session.user);
+        loadSbData(session.user.id);
+      }
+    });
+    const { data: { subscription } } = window.sb.auth.onAuthStateChange((event, session) => {
+      if (event === 'SIGNED_OUT') { setSbUser(null); setAdminAuthed(false); }
+      if (event === 'TOKEN_REFRESHED' && session?.user) { setSbUser(session.user); }
+    });
+    return () => subscription.unsubscribe();
+  }, []);
 
+  async function loadSbData(userId) {
+    try {
+      const res = await sbLoadState(userId);
+      if (res) {
+        sbProfileIds.current = res.profileIds;
+        setAppState(res.state);
+        saveState(res.state);
+      } else {
+        const local = loadState();
+        const hasLocal = local && (
+          local.profiles.child1.coins > 0 ||
+          local.profiles.child2.coins > 0 ||
+          (local.profiles.child1.wordBanks || []).length > 0 ||
+          (local.profiles.child2.wordBanks || []).length > 0
+        );
+        if (hasLocal) {
+          setShowMigrate(true);
+        } else {
+          await initSbProfiles(userId, appState);
+        }
+      }
+    } catch (e) {
+      console.warn('Supabase load failed, using local data', e);
+    }
+  }
+
+  async function initSbProfiles(userId, state) {
+    for (const slot of ['child1', 'child2']) {
+      const p = state.profiles[slot];
+      const id = await sbSaveProfile(userId, slot, { name: p.name, coins: p.coins });
+      if (id) sbProfileIds.current[slot] = id;
+    }
+  }
+
+  async function handleMigrate(doImport) {
+    setShowMigrate(false);
+    if (!sbUser) return;
+    const state = doImport ? (loadState() || appState) : DEFAULT_STATE;
+    for (const slot of ['child1', 'child2']) {
+      const p = state.profiles[slot];
+      const id = await sbSaveProfile(sbUser.id, slot, { name: p.name, coins: p.coins });
+      if (!id) continue;
+      sbProfileIds.current[slot] = id;
+      if (doImport && p.wordBanks?.length) await sbSyncWordBanks(id, p.wordBanks);
+      if (doImport && p.coinHistory?.length) {
+        for (const h of [...p.coinHistory].reverse()) {
+          await window.sb.from('coin_transactions')
+            .insert({ profile_id: id, amount: h.amount, reason: h.reason })
+            .catch(() => {});
+        }
+      }
+    }
+    if (!doImport) {
+      setAppState(DEFAULT_STATE);
+      saveState(DEFAULT_STATE);
+    }
+    // Reload from Supabase so UI reflects the migrated/fresh state
+    const res = await sbLoadState(sbUser.id).catch(() => null);
+    if (res) { setAppState(res.state); saveState(res.state); sbProfileIds.current = res.profileIds; }
+  }
+
+  // ── Persist to localStorage + debounce-sync profiles/wordbanks to Supabase ──
+  useEffect(() => {
+    saveState(appState);
+    if (!sbUser) return;
+    clearTimeout(syncTimer.current);
+    syncTimer.current = setTimeout(() => {
+      sbSaveProfilesAndWords(sbUser.id, appState, sbProfileIds).catch(() => {});
+    }, 2000);
+  }, [appState]);
+
+  // ── Profile mutations ─────────────────────────────────────────────────────────
   function updateProfile(pid, fn) {
     setAppState(s => ({ ...s, profiles: { ...s.profiles, [pid]: fn(s.profiles[pid]) } }));
   }
+
   function awardCoins(pid, amount, reason) {
     updateProfile(pid, p => ({
       ...p, coins: p.coins + amount,
       coinHistory: [{ amount, reason, date: new Date().toLocaleDateString() }, ...(p.coinHistory || [])].slice(0, 50),
     }));
+    const profId = sbProfileIds.current[pid];
+    if (sbUser && profId) {
+      window.sb.from('coin_transactions').insert({ profile_id: profId, amount, reason }).catch(() => {});
+    }
   }
+
   function spendCoins(pid, amount, reason) {
     updateProfile(pid, p => ({
       ...p, coins: Math.max(0, p.coins - amount),
       coinHistory: [{ amount: -amount, reason, date: new Date().toLocaleDateString() }, ...(p.coinHistory || [])].slice(0, 50),
     }));
+    const profId = sbProfileIds.current[pid];
+    if (sbUser && profId) {
+      window.sb.from('coin_transactions').insert({ profile_id: profId, amount: -amount, reason }).catch(() => {});
+    }
   }
 
   const profile = activeProfile ? appState.profiles[activeProfile] : null;
 
-  // Called from round-break screen when child taps Play
+  // ── Test navigation ───────────────────────────────────────────────────────────
   function handleRoundBreakPlay(roundCoins) {
     if (roundCoins > 0) awardCoins(activeProfile, roundCoins, `Round ${ts.round} coins`);
     patchTs({ coinsAlreadyAwarded: ts.coinsAlreadyAwarded + roundCoins });
@@ -129,19 +344,35 @@ function SpellingQuest() {
     setScreen("game");
   }
 
-  // Called when the full test finishes
   function handleTestComplete(totalEarned, isFullScore) {
     const remaining = Math.max(0, totalEarned - ts.coinsAlreadyAwarded);
     awardCoins(activeProfile, remaining, "Spelling test complete");
+    const profId = sbProfileIds.current[activeProfile];
+    if (sbUser && profId) {
+      sbRecordTest(profId, { totalCoins: totalEarned, isFullScore, words: testWords, scores: ts.scores }).catch(() => {});
+    }
     setTestWords(null);
     setTs(freshTest());
     setFromTest(false);
     setScreen("profile");
   }
 
+  async function getTestHistory(pid) {
+    const profId = sbProfileIds.current[pid];
+    if (!profId || !sbUser) return [];
+    const { data } = await window.sb
+      .from('test_sessions')
+      .select('id, total_coins_earned, is_perfect_score, words_tested, completed_at, test_results(word, correct, attempts, coins_earned)')
+      .eq('profile_id', profId)
+      .order('completed_at', { ascending: false })
+      .limit(20);
+    return data || [];
+  }
+
   return (
     <div style={S.app}>
       <div style={S.bg} />
+      {showMigrate && <MigrateModal onConfirm={handleMigrate} />}
       <div style={S.wrap}>
 
         {screen === "home" && (
@@ -152,15 +383,29 @@ function SpellingQuest() {
         )}
 
         {screen === "adminlogin" && (
-          <AdminLogin onSuccess={() => { setAdminAuthed(true); setScreen("admin"); }} onBack={() => setScreen("home")} />
+          <AdminLogin
+            onSuccess={user => {
+              setSbUser(user);
+              setAdminAuthed(true);
+              setScreen("admin");
+              loadSbData(user.id);
+            }}
+            onBack={() => setScreen("home")}
+          />
         )}
 
         {screen === "admin" && (
-          <AdminScreen appState={appState} setAppState={setAppState}
+          <AdminScreen
+            appState={appState}
+            setAppState={setAppState}
+            onAwardCoins={(pid, amount) => awardCoins(pid, amount, "Added by parent")}
+            onResetCoins={pid => updateProfile(pid, p => ({ ...p, coins: 0, coinHistory: [] }))}
             onBack={() => setScreen("home")}
             onStartTest={(pid, words) => {
               setActiveProfile(pid); setTestWords(words); setTs(freshTest()); setScreen("test");
             }}
+            getTestHistory={sbUser ? getTestHistory : null}
+            sbUser={sbUser}
           />
         )}
 
@@ -228,29 +473,157 @@ function HomeScreen({ profiles, onSelectProfile, onAdmin }) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// ADMIN LOGIN
+// ADMIN LOGIN  — Supabase email/password
 // ═══════════════════════════════════════════════════════════════════════════════
 function AdminLogin({ onSuccess, onBack }) {
-  const [pw, setPw] = useState(""); const [err, setErr] = useState(false);
-  function attempt() {
-    if (pw === ADMIN_PASSWORD) onSuccess();
-    else { setErr(true); setPw(""); setTimeout(() => setErr(false), 1800); }
+  const [email, setEmail]   = useState("");
+  const [pw, setPw]         = useState("");
+  const [mode, setMode]     = useState("signin");  // "signin" | "signup"
+  const [err, setErr]       = useState("");
+  const [loading, setLoading] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
+
+  // Auto-login if an existing Supabase session is still valid
+  useEffect(() => {
+    window.sb.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user) onSuccess(session.user);
+      else setCheckingSession(false);
+    });
+  }, []);
+
+  async function attempt() {
+    if (!email.trim() || !pw) { setErr("Enter your email and password."); return; }
+    setLoading(true); setErr("");
+    try {
+      let result;
+      if (mode === "signup") {
+        result = await window.sb.auth.signUp({ email: email.trim(), password: pw });
+        if (result.error) throw result.error;
+        if (result.data?.user && !result.data.session) {
+          setErr("Check your email to confirm your account, then sign in.");
+          setLoading(false); return;
+        }
+      } else {
+        result = await window.sb.auth.signInWithPassword({ email: email.trim(), password: pw });
+        if (result.error) throw result.error;
+      }
+      onSuccess(result.data.user);
+    } catch (e) {
+      setErr(e.message || "Login failed.");
+    }
+    setLoading(false);
   }
+
+  if (checkingSession) {
+    return (
+      <div style={{ textAlign: "center", padding: 60, color: J.limeGreen, fontSize: 18 }}>
+        Checking session...
+      </div>
+    );
+  }
+
   return (
     <div style={{ maxWidth: 380, margin: "60px auto", textAlign: "center" }}>
       <div style={S.card}>
         <div style={{ fontSize: 48, marginBottom: 12 }}>🔒</div>
-        <h2 style={{ ...S.h2, textAlign: "center" }}>Parent Login</h2>
-        <input style={{ ...S.input, fontSize: 20, marginBottom: 14, letterSpacing: 6, borderColor: err ? J.red : J.leafGreen }}
+        <h2 style={{ ...S.h2, textAlign: "center" }}>
+          {mode === "signin" ? "Parent Login" : "Create Account"}
+        </h2>
+        <input
+          style={{ ...S.input, fontSize: 16, letterSpacing: 0.5, marginBottom: 10 }}
+          type="email" placeholder="email address" value={email}
+          onChange={e => setEmail(e.target.value)}
+          autoComplete="email"
+        />
+        <input
+          style={{ ...S.input, fontSize: 20, marginBottom: 14, letterSpacing: 4, borderColor: err ? J.red : J.leafGreen }}
           type="password" placeholder="password" value={pw}
-          onChange={e => setPw(e.target.value)} onKeyDown={e => e.key === "Enter" && attempt()} autoComplete="off" />
-        {err && <div style={{ color: J.red, marginBottom: 10, fontSize: 14 }}>Incorrect password.</div>}
-        <div style={{ display: "flex", gap: 10, justifyContent: "center" }}>
+          onChange={e => setPw(e.target.value)}
+          onKeyDown={e => e.key === "Enter" && attempt()}
+          autoComplete={mode === "signup" ? "new-password" : "current-password"}
+        />
+        {err && <div style={{ color: J.red, marginBottom: 10, fontSize: 13 }}>{err}</div>}
+        <div style={{ display: "flex", gap: 10, justifyContent: "center", marginBottom: 14 }}>
           <button onClick={onBack} style={S.btn(J.bark)}>← Back</button>
-          <button onClick={attempt} style={S.btn(J.leafGreen)}>Enter</button>
+          <button onClick={attempt} disabled={loading} style={{ ...S.btn(J.leafGreen), opacity: loading ? 0.6 : 1 }}>
+            {loading ? "..." : mode === "signup" ? "Create Account" : "Sign In"}
+          </button>
         </div>
-        <p style={{ color: J.lightBark, fontSize: 12, marginTop: 16 }}>Default: parent123</p>
+        <button
+          onClick={() => { setMode(m => m === "signin" ? "signup" : "signin"); setErr(""); }}
+          style={{ background: "none", border: "none", color: J.limeGreen, cursor: "pointer", fontSize: 13, fontFamily: FONT, textDecoration: "underline" }}
+        >
+          {mode === "signin" ? "New parent? Create an account →" : "← Back to sign in"}
+        </button>
       </div>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// PROGRESS TAB  — test history from Supabase
+// ═══════════════════════════════════════════════════════════════════════════════
+function ProgressTab({ pid, getTestHistory }) {
+  const [history, setHistory]   = useState(null);
+  const [loading, setLoading]   = useState(true);
+
+  useEffect(() => {
+    setLoading(true);
+    setHistory(null);
+    getTestHistory(pid)
+      .then(data => { setHistory(data); setLoading(false); })
+      .catch(() => { setHistory([]); setLoading(false); });
+  }, [pid]);
+
+  if (loading) return <div style={{ color: J.limeGreen, padding: 20 }}>Loading history...</div>;
+  if (!history?.length) return <div style={{ color: J.lightBark, padding: 20 }}>No test sessions recorded yet.</div>;
+
+  // Build per-word accuracy stats
+  const wordStats = {};
+  history.forEach(session => {
+    (session.test_results || []).forEach(r => {
+      if (!wordStats[r.word]) wordStats[r.word] = { correct: 0, total: 0, totalAttempts: 0 };
+      wordStats[r.word].total++;
+      if (r.correct) wordStats[r.word].correct++;
+      wordStats[r.word].totalAttempts += r.attempts;
+    });
+  });
+  const sortedWords = Object.entries(wordStats).sort(([, a], [, b]) =>
+    (a.correct / a.total) - (b.correct / b.total)
+  );
+
+  return (
+    <div>
+      <h3 style={{ color: J.gold, marginTop: 0 }}>Recent Sessions</h3>
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 28 }}>
+        {history.slice(0, 10).map(s => (
+          <div key={s.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "rgba(21,101,192,.12)", border: `1px solid ${J.bark}`, borderRadius: 10, padding: "10px 14px", fontSize: 14 }}>
+            <span style={{ color: J.lightBark }}>{new Date(s.completed_at).toLocaleDateString()}</span>
+            <span style={{ color: J.cream }}>{s.words_tested} words</span>
+            <span style={{ color: J.coin }}>🪙 {s.total_coins_earned}</span>
+            {s.is_perfect_score && <span style={{ color: J.gold }}>⭐ Perfect</span>}
+          </div>
+        ))}
+      </div>
+      {sortedWords.length > 0 && (
+        <>
+          <h3 style={{ color: J.gold }}>Word Accuracy</h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {sortedWords.map(([word, stats]) => {
+              const pct = Math.round((stats.correct / stats.total) * 100);
+              return (
+                <div key={word} style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <span style={{ width: 130, color: J.cream, fontSize: 14 }}>{word}</span>
+                  <div style={{ flex: 1, height: 10, background: "rgba(0,0,0,.4)", borderRadius: 5, overflow: "hidden" }}>
+                    <div style={{ width: `${pct}%`, height: "100%", background: pct >= 80 ? J.leafGreen : pct >= 50 ? J.amber : J.red, borderRadius: 5 }} />
+                  </div>
+                  <span style={{ width: 44, textAlign: "right", color: pct >= 80 ? J.limeGreen : pct >= 50 ? J.amber : J.red, fontSize: 13 }}>{pct}%</span>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -258,7 +631,7 @@ function AdminLogin({ onSuccess, onBack }) {
 // ═══════════════════════════════════════════════════════════════════════════════
 // ADMIN
 // ═══════════════════════════════════════════════════════════════════════════════
-function AdminScreen({ appState, setAppState, onBack, onStartTest }) {
+function AdminScreen({ appState, setAppState, onAwardCoins, onResetCoins, onBack, onStartTest, getTestHistory, sbUser }) {
   const [tab, setTab] = useState("words");
   const [pid, setPid] = useState("child1");
   const [newWord, setNewWord] = useState("");
@@ -300,19 +673,38 @@ function AdminScreen({ appState, setAppState, onBack, onStartTest }) {
   }
 
   function addCoins(p) {
-    const amt = parseInt(coinAmt); if (isNaN(amt)||amt<=0) return;
-    setAppState(s => { const pr=s.profiles[p]; return {...s,profiles:{...s.profiles,[p]:{...pr,coins:pr.coins+amt,coinHistory:[{amount:amt,reason:"Added by parent",date:new Date().toLocaleDateString()},...(pr.coinHistory||[])].slice(0,50)}}}; });
-    setCoinMsg(`+${amt} coins → ${appState.profiles[p].name}!`); setCoinAmt(""); setTimeout(()=>setCoinMsg(""),2500);
+    const amt = parseInt(coinAmt); if (isNaN(amt) || amt <= 0) return;
+    onAwardCoins(p, amt);
+    setCoinMsg(`+${amt} coins → ${appState.profiles[p].name}!`);
+    setCoinAmt("");
+    setTimeout(() => setCoinMsg(""), 2500);
+  }
+
+  async function handleSignOut() {
+    await window.sb.auth.signOut();
+    onBack();
   }
 
   const allWords = (prof.wordBanks||[]).flatMap(b=>b.words.map(w=>({word:w,week:b.week})));
-  const TABS = [["words","📚 Words"],["testbuilder","🧪 Test Builder"],["names","✏️ Names"],["coins","🪙 Coins"]];
+  const TABS = [
+    ["words","📚 Words"],
+    ["testbuilder","🧪 Test Builder"],
+    ["names","✏️ Names"],
+    ["coins","🪙 Coins"],
+    ...(getTestHistory ? [["progress","📊 Progress"]] : []),
+  ];
 
   return (
     <div>
-      <div style={{display:"flex",alignItems:"center",gap:16,marginBottom:24}}>
+      <div style={{display:"flex",alignItems:"center",gap:16,marginBottom:24,flexWrap:"wrap"}}>
         <button onClick={onBack} style={S.btn(J.bark)}>← Back</button>
         <h2 style={{...S.h2,margin:0}}>⚙️ Admin Area</h2>
+        {sbUser && (
+          <div style={{marginLeft:"auto",display:"flex",alignItems:"center",gap:10}}>
+            <span style={{color:J.lightBark,fontSize:12}}>{sbUser.email}</span>
+            <button onClick={handleSignOut} style={{...S.btn(J.bark),fontSize:12,padding:"5px 12px"}}>Sign out</button>
+          </div>
+        )}
       </div>
       <div style={{display:"flex",gap:10,marginBottom:20}}>
         {["child1","child2"].map(p=>(
@@ -422,11 +814,17 @@ function AdminScreen({ appState, setAppState, onBack, onStartTest }) {
                 <input style={{...S.input,width:110,fontSize:16}} type="number" placeholder="amount" min="1"
                   value={coinPid===p?coinAmt:""} onFocus={()=>setCoinPid(p)} onChange={e=>{setCoinPid(p);setCoinAmt(e.target.value);}} />
                 <button onClick={()=>addCoins(p)} style={S.btn(J.limeGreen,J.darkGreen)}>+ Add coins</button>
-                <button onClick={()=>setAppState(s=>({...s,profiles:{...s.profiles,[p]:{...s.profiles[p],coins:0,coinHistory:[]}}}))} style={{...S.btn(J.red),fontSize:13,padding:"8px 14px"}}>Reset</button>
+                <button onClick={()=>onResetCoins(p)} style={{...S.btn(J.red),fontSize:13,padding:"8px 14px"}}>Reset</button>
               </div>
             </div>
           ))}
           {coinMsg && <div style={{color:J.gold,fontSize:16,padding:"8px 14px",background:"rgba(255,193,7,.1)",borderRadius:8}}>✓ {coinMsg}</div>}
+        </div>
+      )}
+
+      {tab==="progress" && getTestHistory && (
+        <div style={S.card}>
+          <ProgressTab pid={pid} getTestHistory={getTestHistory} />
         </div>
       )}
     </div>
@@ -497,10 +895,9 @@ function TestScreen({ pid, profile, words, ts, patchTs, onRoundBreakPlay, onComp
   const inputRef = useRef();
   const currentWord = words[wordIdx];
 
-  // Trigger word presentation whenever we enter phase==="show"
   useEffect(() => {
     if (phase !== "show") return;
-    patchTs({ feedback: null }); // clear any stale feedback
+    patchTs({ feedback: null });
     const word = words[wordIdx];
     if (round === 1) {
       patchTs({ showWord: true });
@@ -521,7 +918,6 @@ function TestScreen({ pid, profile, words, ts, patchTs, onRoundBreakPlay, onComp
     }
   }, [wordIdx, round, phase]);
 
-  // ── Coin tallying helpers ────────────────────────────────────────────────────
   function coinsForEntry(entry) {
     if (!entry?.correct) return 0;
     const a = entry.attempts || 0;
@@ -532,7 +928,6 @@ function TestScreen({ pid, profile, words, ts, patchTs, onRoundBreakPlay, onComp
     return words.reduce((sum, w) => sum + coinsForEntry(sc[`${r}-${w}`]), 0);
   }
 
-  // ── Submission ───────────────────────────────────────────────────────────────
   function submitAnswer() {
     const answer = ts.inputVal?.trim().toLowerCase() || "";
     const correct = answer === currentWord.toLowerCase();
@@ -566,10 +961,8 @@ function TestScreen({ pid, profile, words, ts, patchTs, onRoundBreakPlay, onComp
     if (wordIdx + 1 < words.length) {
       patchTs({ wordIdx: wordIdx + 1, phase: "show" });
     } else if (round < 3) {
-      // End of round — show break screen
       patchTs({ phase: "break" });
     } else {
-      // All done — compute final totals
       let total = 0; let allFirst = true;
       words.forEach(w => {
         const e = latestScores[`3-${w}`];
@@ -581,7 +974,6 @@ function TestScreen({ pid, profile, words, ts, patchTs, onRoundBreakPlay, onComp
     }
   }
 
-  // ── BREAK SCREEN (between rounds) ────────────────────────────────────────────
   if (phase === "break") {
     const earned = roundCoins(round, scores);
     const nextLabel = round + 1 === 2 ? "Round 2 — Hear & Write" : "Round 3 — Final Challenge";
@@ -626,7 +1018,6 @@ function TestScreen({ pid, profile, words, ts, patchTs, onRoundBreakPlay, onComp
     );
   }
 
-  // ── DONE SCREEN ───────────────────────────────────────────────────────────────
   if (phase === "done") {
     const { totalCoins = 0, isFullScore = false } = ts;
     const remaining = Math.max(0, totalCoins - coinsAlreadyAwarded);
@@ -669,7 +1060,6 @@ function TestScreen({ pid, profile, words, ts, patchTs, onRoundBreakPlay, onComp
     );
   }
 
-  // ── ACTIVE TEST ───────────────────────────────────────────────────────────────
   const inputVal = ts.inputVal || "";
   const feedback = ts.feedback || null;
   const showWord = ts.showWord || false;
@@ -926,7 +1316,6 @@ function GameCanvas({ onBack,startLives,score,setScore,timeLeft,setTimeLeft,live
       coins.forEach(c=>{if(!c.collected&&collides(player,{x:c.x,y:c.y,w:18,h:18})){c.collected=true;localScore+=5;setScore(localScore);}});
       if(player.x+player.w>=flag.x){running=false;setGamePhase("win");setScore(localScore+50);}
 
-      // ── DRAW ────────────────────────────────────────────────────────────────
       const skyG=ctx.createLinearGradient(0,0,0,H);
       skyG.addColorStop(0,"#0a0020");skyG.addColorStop(.5,"#0d1a4a");skyG.addColorStop(1,"#1a3a6b");
       ctx.fillStyle=skyG;ctx.fillRect(0,0,W,H);
@@ -1006,10 +1395,8 @@ function GameCanvas({ onBack,startLives,score,setScore,timeLeft,setTimeLeft,live
   );
 }
 
-
     const root = ReactDOM.createRoot(document.getElementById('root'));
-    const ComponentToRender = SpellingQuest;
-    root.render(React.createElement(ComponentToRender));
+    root.render(React.createElement(SpellingQuest));
   </script>
 </body>
 </html>
